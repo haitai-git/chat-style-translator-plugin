@@ -166,3 +166,72 @@ def test_scene_pages_are_read_only_and_link_to_the_next_page(tmp_path: Path) -> 
         assert len(plugin._store.get_model("daily")["scenes"][0]["statements"]) == 12
 
     run(scenario())
+
+
+def test_command_mounts_survive_config_reload_until_model_list_is_edited(tmp_path: Path) -> None:
+    def create_bot(models):
+        return make_env(tmp_path, owner={"qq": [OWNER]}, groups={
+            "items": [{"group_id": GROUP, "models": models, "prefer_group_models": True}],
+        })
+
+    async def scenario() -> None:
+        bot = create_bot(["configured"])
+        for file_id in ("configured", "manual", "another"):
+            await bot._store.save_model({"model_id": file_id, "name": file_id})
+        await bot._sync_groups_from_config()
+
+        replies = await asyncio.gather(
+            execute(bot, f"/风格启用 manual {GROUP}"),
+            execute(bot, f"/风格启用 another {GROUP}"),
+            execute(bot, f"/风格停用 configured {GROUP}"),
+        )
+        assert all("已审核通过并挂载" in reply for reply in replies[:2])
+        assert "摘除" in replies[2]
+        for instance in (bot, create_bot(["configured"])):
+            await instance._sync_groups_from_config()
+            assert set(instance._resolve_active_models(GROUP)) == {"manual", "another"}
+
+        assert "已删除模型" in await execute(bot, "/风格删除模型 another")
+        await bot._store.save_model({"model_id": "another", "name": "新模型"})
+        await bot._sync_groups_from_config()
+        assert bot._resolve_active_models(GROUP) == ["manual"]
+
+        edited = create_bot(["configured", "another"])
+        await edited._sync_groups_from_config()
+        assert edited._resolve_active_models(GROUP) == ["configured", "another"]
+
+    run(scenario())
+
+
+def test_rebinding_a_webui_group_keeps_its_binding_source(tmp_path: Path) -> None:
+    bot = make_env(tmp_path, owner={"qq": [OWNER]}, groups={"items": [{"group_id": GROUP}]})
+
+    async def scenario() -> None:
+        await bot._sync_groups_from_config()
+        assert "由 WebUI" in await execute(bot, f"/风格绑定群 {GROUP}")
+        assert bot._store.get_group(GROUP)["source"] == "config"
+
+        without_group = make_env(tmp_path, owner={"qq": [OWNER]})
+        await without_group._sync_groups_from_config()
+        assert not without_group._store.is_bound(GROUP)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("command_text", ["/风格拉取历史", f"/风格拉取历史 {GROUP}", f"/风格拉取历史 {GROUP} 0"])
+def test_history_count_zero_is_rejected_before_scheduling(tmp_path: Path, command_text: str) -> None:
+    bot = make_env(tmp_path, owner={"qq": [OWNER]}, collection={"backfill_count": 0})
+    backfill = bot._run_backfill = AsyncMock()
+
+    async def scenario() -> None:
+        await bot._store.bind_group(GROUP)
+        reply = await execute(bot, command_text)
+        assert "「历史回填条数」为 0" in reply and "已开始" not in reply
+        await asyncio.sleep(0)
+        backfill.assert_not_called()
+
+        assert "已开始回填" in await execute(bot, f"/风格拉取历史 {GROUP} 30")
+        await asyncio.sleep(0)
+        backfill.assert_awaited_once_with(GROUP, count=30, notify=True)
+
+    run(scenario())

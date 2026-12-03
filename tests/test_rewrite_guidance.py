@@ -133,6 +133,7 @@ def test_explicit_keep_returned_only_after_the_rewrite_call(tmp_path: Path) -> N
 
 
 
+@pytest.mark.parametrize("limit_particles", [False, True])
 @pytest.mark.parametrize(("draft", "minimum", "judge_short", "candidate", "mode", "expected"), [
     ("现在出发！！😀", 5, False, "现在就出发！！", "skip", "现在出发！！😀"),
     ("现在就出发。", 5, False, "现在这就出发。", "force", "现在这就出发。"),
@@ -143,12 +144,15 @@ def test_explicit_keep_returned_only_after_the_rewrite_call(tmp_path: Path) -> N
     ("嗯", 5, True, "[[KEEP_ORIGINAL]]", "judge", "嗯"),
     ("嗯", 0, False, "嗯嗯", "force", "嗯嗯"),
     ("选 A 号 2", 4, False, "我选 A 号 2", "force", "我选 A 号 2"),
+    ("就一起过去吧", 5, False, "那就一起过去吧", "force", "那就一起过去吧"),
 ])
 def test_word_enrichment_threshold_and_short_judgment(
     tmp_path: Path, draft: str, minimum: int, judge_short: bool, candidate: str, mode: str, expected: str,
+    limit_particles: bool,
 ) -> None:
     bot = make_env(tmp_path, inject={
         "global_models": ["daily"], "enrich_min_chars": minimum, "enrich_short_replies": judge_short,
+        "limit_sentence_end_particles": limit_particles,
     })
     generate = bot.ctx.llm.generate = AsyncMock(return_value={"success": True, "response": candidate})
 
@@ -171,5 +175,8 @@ def test_word_enrichment_threshold_and_short_judgment(
         assert incoming in prompt["content"]
         assert ("本次必须补词，即使草稿已经自然也要补" in system["content"]) == (mode == "force")
         assert ("先结合来话判断" in system["content"]) == (mode == "judge")
+        assert ("避免习惯性添加或堆叠" in system["content"]) == limit_particles
+        assert ("可以适量保留或添加" in system["content"]) == limit_particles
+        assert ("优先补入自然的衔接词" in system["content"]) == (limit_particles and mode == "force")
 
     run(scenario())

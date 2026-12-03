@@ -882,9 +882,8 @@ class TestAutoEnableModels:
         for group in ("88880001", "任意未绑定群"):
             assert set(plugin._resolve_active_models(group)) == {"approved", "scoped", pending}
         assert store.get_model(pending)["status"] == "pending"
-        status = run(plugin.get_config_widget_state())["active_models"].text
-        assert "目录自动生效　3 个模型" in status
-        assert "群聊通用模型和群挂载暂时停用" in status
+        assert [widget.id for widget in plugin.config_widgets] == ["reply_preview"]
+        assert set(run(plugin.get_config_widget_state())) == {"reply_preview"}
         assert plugin._active_model_source("approved", "88880001") == "目录自动生效"
 
         raw_config["plugin"]["auto_enable_models"] = False

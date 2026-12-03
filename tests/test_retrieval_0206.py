@@ -84,7 +84,7 @@ def test_hybrid_routes_synonym_and_preview_uses_actual_reference(tmp_path: Path)
         assert len(reference) <= 2500
         assert "线下聚餐" in reference and "排位组队" not in reference and "旧群梗原话" not in reference
         widgets = await plugin.get_config_widget_state()
-        assert "2/2 个场景已索引" in widgets["active_models"].text
+        assert "2/2 个场景已索引" in plugin._semantic_index.status()
         preview = widgets["reply_preview"].text
         assert "混合检索" in preview and "线下聚餐（向量 1.00）" in preview and incoming not in preview
 
@@ -464,7 +464,7 @@ def test_switch_embedding_source_routes_index_and_query_to_the_selected_task(tmp
 
         await select_task("image_embedding")
         assert embed.await_args.kwargs["task_name"] == "image_embedding"
-        assert "multimodal-vectors" in (await plugin.get_config_widget_state())["active_models"].text
+        assert "multimodal-vectors" in plugin._semantic_index.status()
 
         incoming = "要不要出去搓一顿"
         await plugin.handle_message(dict(sample_message(group_id=GROUP, text=incoming), message_id="query"))
@@ -475,7 +475,7 @@ def test_switch_embedding_source_routes_index_and_query_to_the_selected_task(tmp
         assert "线下聚餐" in plugin._rewrite_with_llm.await_args.args[0]
 
         await select_task("embedding")
-        assert "text-vectors" in (await plugin.get_config_widget_state())["active_models"].text
+        assert "text-vectors" in plugin._semantic_index.status()
         assert embed.await_count == 3
 
     run(scenario())

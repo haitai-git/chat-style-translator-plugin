@@ -111,7 +111,7 @@ def test_reply_trace_uses_exact_message_and_combined_budget(tmp_path: Path) -> N
         assert "周末聚餐" in preview and "短句、语气自然" in preview and "未找到安全的补词方式" in preview
         assert f"微调前　{draft}" in preview and f"微调后　{draft}" in preview
         assert earlier not in preview and "某句真实范例" not in preview
-        assert "food_a（全局配置）" in widgets["active_models"].text
+        assert "food_a（全局配置）" in preview
 
         for reply_id in ("unavailable", ""):
             await plugin.rewrite_style_response(response=draft, session_id=SESSION, reply_message_id=reply_id)

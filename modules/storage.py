@@ -113,6 +113,8 @@ class StyleStore:
         platform: str = "qq",
         group_name: str = "",
         source: str = "command",
+        *,
+        model_refs: List[str] | None = None,
     ) -> Dict[str, Any]:
         """绑定一个群，返回群信息。重复绑定只更新元信息。
 
@@ -121,6 +123,7 @@ class StyleStore:
             platform: 平台名。
             group_name: 群名称（可选）。
             source: 绑定来源，``command`` 表示 /风格绑定群 命令，``config`` 表示插件配置。
+            model_refs: WebUI 设置的模型引用。列表有改动时，以新列表重置该群的指令挂载。
         """
 
         group_id = str(group_id).strip()
@@ -140,11 +143,46 @@ class StyleStore:
                 groups[group_id] = group
             else:
                 group["platform"] = platform or group.get("platform", "qq")
-                group["source"] = source or group.get("source", "command")
+                if source == "config" or group.get("source") != "config":
+                    group["source"] = source or group.get("source", "command")
                 if group_name:
                     group["group_name"] = group_name
+            if model_refs is not None:
+                if group.get("configured_model_refs") != model_refs:
+                    group["configured_model_refs"] = model_refs
+                    group.pop("model_mount_overrides", None)
+                overrides = group.get("model_mount_overrides", {})
+                mounted = [
+                    file_id for ref in model_refs
+                    if (file_id := self.find_model_file(ref)) and overrides.get(file_id, True)
+                ]
+                mounted.extend(file_id for file_id, enabled in overrides.items() if enabled)
+                group["active_models"] = list(dict.fromkeys(mounted))
             _atomic_write(self._groups_path, groups)
             return group
+
+    async def set_group_model_enabled(self, group_id: str, file_id: str, enabled: bool) -> bool | None:
+        """更新群挂载。群未绑定时返回 None，挂载状态有变化时返回 True。"""
+
+        async with self._lock:
+            groups = self.list_groups()
+            group = groups.get(str(group_id).strip())
+            if group is None:
+                return None
+            if enabled and not self._model_path(file_id).is_file():
+                raise FileNotFoundError(self._model_path(file_id))
+            mounted = list(group.get("active_models") or [])
+            if (file_id in mounted) == enabled:
+                return False
+            if enabled:
+                mounted.append(file_id)
+            else:
+                mounted.remove(file_id)
+            group["active_models"] = mounted
+            if group.get("source") == "config":
+                group.setdefault("model_mount_overrides", {})[file_id] = enabled
+            _atomic_write(self._groups_path, groups)
+            return True
 
     async def unbind_group(self, group_id: str) -> bool:
         """解绑群，同时删除收集的消息。返回是否真的解绑了。"""
@@ -483,12 +521,21 @@ class StyleStore:
             if not path.is_file():
                 return False
             path.unlink(missing_ok=True)
-            self._profiles.remove(self._profile_key(path.stem))
-        for group in self.list_groups().values():
-            active = group.get("active_models", [])
-            if isinstance(active, list) and target_file in active:
-                active.remove(target_file)
-                await self.set_group_field(str(group.get("group_id", "")), "active_models", active)
+            file_id = path.stem
+            self._profiles.remove(self._profile_key(file_id))
+            groups = self.list_groups()
+            changed = False
+            for group in groups.values():
+                active = group.get("active_models") or []
+                if file_id in active:
+                    group["active_models"] = [model for model in active if model != file_id]
+                    changed = True
+                overrides = group.get("model_mount_overrides") or {}
+                if file_id in overrides:
+                    del overrides[file_id]
+                    changed = True
+            if changed:
+                _atomic_write(self._groups_path, groups)
         return True
 
     @staticmethod

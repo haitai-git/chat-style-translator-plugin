@@ -158,7 +158,8 @@ model_b = "beta"
         assert inject["embedding_task"]["default"] == "embedding"
         assert sorted(inject, key=lambda name: inject[name]["order"]) == [
             "enabled", "rewrite_strength", "block_emoji", "reference_mode", "semantic_retrieval",
-            "embedding_task", "auto_enable_models", "global_models", "rewrite_model", "max_chars",
+            "embedding_task", "auto_enable_models", "limit_sentence_end_particles", "global_models",
+            "rewrite_model", "max_chars",
             "enrich_min_chars", "enrich_short_replies", "rewrite_timeout_seconds", "hook_timeout_seconds",
         ]
         assert inject["rewrite_strength"]["ui_type"] == "slider"
@@ -168,6 +169,8 @@ model_b = "beta"
         assert inject["enrich_short_replies"]["ui_type"] == "switch"
         assert inject["enrich_short_replies"]["default"] is False
         assert inject["auto_enable_models"]["ui_type"] == "switch"
+        assert inject["limit_sentence_end_particles"]["ui_type"] == "switch"
+        assert inject["limit_sentence_end_particles"]["default"] is False
         assert inject["rewrite_model"]["placeholder"] == "微调模型任务名（默认 planner）"
         assert "关闭「模型目录自动生效」后使用" in inject["global_models"]["hint"]
         assert "planner" in inject["rewrite_model"]["description"]

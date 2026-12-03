@@ -177,7 +177,7 @@ class PluginSection(PluginConfigBase):
         json_schema_extra={"label": "启用插件"},
     )
     config_version: str = Field(
-        default="1.0.0",
+        default="1.0.1",
         description="配置版本号，升级配置结构时递增",
         json_schema_extra={"label": "配置版本号", "disabled": True},
     )
@@ -669,6 +669,15 @@ class InjectSection(PluginConfigBase):
             "order": 6,
         },
     )
+    limit_sentence_end_particles: bool = Field(
+        default=False,
+        description="回复微调时减少额外的句尾语气助词，需要表达原有语气时仍可使用。",
+        json_schema_extra={
+            "label": "少用句尾语气词",
+            "hint": "少加「啊、哦、嘛」这类句尾词，语气需要时仍可用。",
+            "order": 7,
+        },
+    )
     global_models: List[str] = Field(
         default_factory=list,
         description="群聊通用模型 ID 列表：列表中的模型对所有群聊（含未绑定群）生效",
@@ -676,7 +685,7 @@ class InjectSection(PluginConfigBase):
             "label": "群聊通用模型 ID",
             "placeholder": "输入通用风格模型 ID",
             "hint": "关闭「模型目录自动生效」后使用。模型 ID 可用 /风格列表 查看。",
-            "order": 7,
+            "order": 8,
         },
     )
     max_chars: int = Field(
@@ -685,7 +694,7 @@ class InjectSection(PluginConfigBase):
         json_schema_extra={
             "label": "参考文本上限",
             "hint": "按场景时，得分高的场景优先占用参考字数。",
-            "order": 9,
+            "order": 10,
         },
     )
     reference_mode: Literal["整体风格", "按场景"] = Field(
@@ -724,7 +733,7 @@ class InjectSection(PluginConfigBase):
             "label": "微调模型任务名",
             "placeholder": "微调模型任务名（默认 planner）",
             "hint": "留空使用 planner。",
-            "order": 8,
+            "order": 9,
         },
     )
     rewrite_strength: int = Field(
@@ -747,7 +756,7 @@ class InjectSection(PluginConfigBase):
         json_schema_extra={
             "label": "必补词最低字数",
             "hint": "只计汉字、字母和数字。0 表示所有草稿补词。",
-            "order": 10,
+            "order": 11,
         },
     )
     enrich_short_replies: bool = Field(
@@ -756,13 +765,13 @@ class InjectSection(PluginConfigBase):
         json_schema_extra={
             "label": "短句先判断再微调",
             "hint": "低于最低字数时，开启后由模型判断是否微调。",
-            "order": 11,
+            "order": 12,
         },
     )
     rewrite_timeout_seconds: float = Field(
         default=60.0,
         description="单次微调请求的最长等待时间（秒），超时沿用草稿处理结果",
-        json_schema_extra={"label": "微调超时(秒)", "step": 1, "order": 12},
+        json_schema_extra={"label": "微调超时(秒)", "step": 1, "order": 13},
     )
     hook_timeout_seconds: float = Field(
         default=60.0,
@@ -772,7 +781,7 @@ class InjectSection(PluginConfigBase):
             "label": "微调 Hook 超时(秒)",
             "hint": "包含本地检索和模型请求。",
             "step": 1,
-            "order": 13,
+            "order": 14,
         },
     )
     block_emoji: bool = Field(
@@ -911,7 +920,6 @@ class ChatStyleTranslatorPlugin(MaiBotPlugin):
     config_model = ChatStyleTranslatorConfig
     if ConfigWidget is not None:
         config_widgets = [
-            ConfigWidget(id="active_models", kind="status", label="生效模型与来源"),
             ConfigWidget(id="reply_preview", kind="status", label="最近一次微调"),
         ]
 
@@ -1215,7 +1223,7 @@ class ChatStyleTranslatorPlugin(MaiBotPlugin):
         """把配置里的群列表同步到存储（群绑定 + 该群使用的模型）。
 
         规则：
-        - 配置中的群：自动绑定，并把该群使用的模型（模型名或 ID）写入挂载列表；
+        - 配置中的群：自动绑定，合并 WebUI 模型列表与指令挂载，直到该群的模型列表被修改；
         - 曾由配置绑定、但已从配置删除的群：自动解绑；
         - 通过 /风格绑定群 命令绑定的群：不受配置同步影响。
         """
@@ -1228,20 +1236,13 @@ class ChatStyleTranslatorPlugin(MaiBotPlugin):
             if str(item.group_id or "").strip()
         }
         for group_id, item in config_items.items():
+            model_refs = list(dict.fromkeys(ref for value in item.models if (ref := value.strip())))
             await self._store.bind_group(
                 group_id,
                 platform=str(item.platform or "qq").strip() or "qq",
                 source="config",
+                model_refs=model_refs,
             )
-            resolved: List[str] = []
-            for reference in item.models or []:
-                reference = str(reference).strip()
-                if not reference:
-                    continue
-                model_file = self._store.find_model_file(reference)
-                if model_file:
-                    resolved.append(model_file)
-            await self._store.set_group_field(group_id, "active_models", resolved)
         for group_id, group in list(self._store.list_groups().items()):
             if group.get("source") == "config" and group_id not in config_items:
                 await self._store.unbind_group(group_id)
@@ -2028,26 +2029,6 @@ class ChatStyleTranslatorPlugin(MaiBotPlugin):
     async def get_config_widget_state(self) -> Dict[str, Any]:
         if ConfigWidgetState is None:
             return {}
-        lines = []
-        if self._store is None:
-            lines.append("插件正在初始化")
-        elif not self.config.inject.enabled:
-            lines.append("回复微调已关闭")
-        elif self._auto_enable_models:
-            catalog = self._store.model_catalog()
-            self._update_directory_index(catalog)
-            lines.append(f"目录自动生效　{len(catalog)} 个模型")
-            lines.append("群聊通用模型和群挂载暂时停用")
-            if catalog:
-                lines.append("、".join(file_id for file_id, _ in catalog))
-        else:
-            lines.extend(f"{file_id}（{self._active_model_source(file_id)}）" for file_id in self._global_models)
-            for group_id in self._store.list_groups():
-                if self._global_models and group_id not in self._group_style_overrides:
-                    continue
-                active = self._resolve_active_models(group_id)
-                models = "、".join(f"{item}（{self._active_model_source(item, group_id)}）" for item in active)
-                lines.append(f"群 {group_id}　{models or '未挂载'}")
         trace = self._last_rewrite_trace
         preview = []
         if "before" in trace:
@@ -2055,8 +2036,6 @@ class ChatStyleTranslatorPlugin(MaiBotPlugin):
             preview.append("微调后　" + trace["after"])
         if trace.get("models"):
             preview.append("参考模型　" + "、".join(trace["models"]))
-        if self.config.inject.reference_mode == "按场景" and self.config.inject.semantic_retrieval:
-            lines.append(self._semantic_index.status() if self._semantic_index else "语义索引未启动")
         if trace.get("retrieval"):
             preview.append("参考方式　" + trace["retrieval"])
         if trace.get("scenes"):
@@ -2067,7 +2046,6 @@ class ChatStyleTranslatorPlugin(MaiBotPlugin):
             preview.append(f"参考字数　{trace['chars']}")
         preview.append(trace.get("reason", "尚未经历回复微调"))
         return {
-            "active_models": ConfigWidgetState(text="\n".join(lines)[:2000] or "暂无生效模型", tone="neutral"),
             "reply_preview": ConfigWidgetState(text="\n".join(preview)[:2000], tone="neutral"),
         }
 
@@ -2382,10 +2360,16 @@ class ChatStyleTranslatorPlugin(MaiBotPlugin):
             degree = "较强：可以更明显地调整用词、语气、句式和口语化表达，让句子明显贴近群聊风格，但仍不得改变原意"
         else:
             degree = "强烈：可以大胆调整用词、语气、句式和口语化表达，让句子充分贴合群聊风格，但必须保持原意严格不变"
+        limit_particles = self.config.inject.limit_sentence_end_particles
         if self._requires_word_enrichment(response):
+            enrichment_options = (
+                "优先补入自然的衔接词、句中助词，或用更完整的口语表达补足原意。"
+                if limit_particles else
+                "至少补入一个自然的助词、语气词、衔接词，或用更完整的口语表达补足草稿已表达的意思。"
+            )
             enrichment_rule = (
-                "本次必须补词，即使草稿已经自然也要补。至少补入一个自然的助词、语气词、衔接词，"
-                "或用更完整的口语表达补足草稿已表达的意思。只改标点或原样输出不算补词。"
+                f"本次必须补词，即使草稿已经自然也要补。{enrichment_options}"
+                "只改标点或原样输出不算补词。"
                 "尽量只做一处改动，补词不能改变语气立场、事实或任何动作和条件。"
                 f"只有找不到任何保持原意的安全改法时，才输出标记 {_KEEP_ORIGINAL}。"
             )
@@ -2414,6 +2398,11 @@ class ChatStyleTranslatorPlugin(MaiBotPlugin):
             "5. 若指定了必须逐字保留的动作及条件，逐字保留这些片段及其肯定、否定关系。"
             "保留通知对象、方式和触发条件，只润色片段周围的文字。"
         )
+        if limit_particles:
+            system += (
+                "\n少用句尾的「啊、哦、嘛、啦、呀」等语气助词，避免习惯性添加或堆叠。"
+                "优先通过措辞和句子节奏表达语气。需要维持原有的疑问、缓和或强调语气时，可以适量保留或添加。"
+            )
         if semantic_words:
             system += (
                 "\n先查看原始草稿是否使用了黑名单词的同义、谐音或变形，或字面删词后是否需要补字才通顺。"
@@ -3346,10 +3335,12 @@ class ChatStyleTranslatorPlugin(MaiBotPlugin):
         group_id = str((kwargs.get("matched_groups") or {}).get("group_id") or current)
         if not group_id:
             return await self._reply(kwargs, "私聊绑定需要指定群号，例如 /风格绑定群 123456789。")
-        await self._store.bind_group(group_id)
+        group = await self._store.bind_group(group_id)
         stream_id = str(kwargs.get("stream_id") or "")
         if stream_id and group_id == current:
             self._remember_session_mapping(stream_id, group_id)
+        if group["source"] == "config":
+            return await self._reply(kwargs, f"群 {group_id} 已绑定，由 WebUI 的「群绑定与模型」管理。")
         auto_count = self.config.collection.auto_analyze_count
         daily_time = str(self.config.collection.daily_time or "").strip()
         trigger_desc = f"收集满 {auto_count} 条自动分析" if auto_count > 0 else "不按条数触发"
@@ -3468,27 +3459,26 @@ class ChatStyleTranslatorPlugin(MaiBotPlugin):
         groups = kwargs.get("matched_groups") or {}
         group_id = str(groups.get("group_id") or "").strip()
         recent = str(groups.get("recent") or "").strip()
-        count = str(groups.get("count") or recent).strip()
-        if recent and not self._command_group(kwargs):
+        count_text = str(groups.get("count") or recent).strip()
+        current_group = self._command_group(kwargs)
+        if recent and not current_group:
             return await self._reply(kwargs, "私聊回填请写群号和条数，例如 /风格拉取历史 123456789 300。")
-        if not group_id:
-            group_id = self._command_group(kwargs)
-        count = int(count) if count.isdigit() else 0
-        if not group_id:
-            group_ids = [str(gid) for gid in self._store.list_groups().keys()]
-            if not group_ids:
-                return await self._reply(kwargs, "尚未绑定任何群，无法回填。")
-            for gid in group_ids:
-                asyncio.get_running_loop().create_task(
-                    self._run_backfill(gid, count=count, notify=True)
-                )
-            return await self._reply(kwargs, f"已开始对 {len(group_ids)} 个绑定群执行历史回填（后台执行）。结果会私聊通知。")
-        if not self._store.is_bound(group_id):
+        group_id = group_id or current_group
+        if group_id and not self._store.is_bound(group_id):
             return await self._reply(kwargs, f"群 {group_id} 未绑定。先用 /风格绑定群 {group_id}。")
-        asyncio.get_running_loop().create_task(
-            self._run_backfill(group_id, count=count, notify=True)
-        )
-        return await self._reply(kwargs, f"已开始回填群 {group_id}（后台执行）。结果会私聊通知。")
+        group_ids = [group_id] if group_id else list(self._store.list_groups())
+        if not group_ids:
+            return await self._reply(kwargs, "尚未绑定任何群，无法回填。")
+        count = (int(count_text) if count_text.isdigit() else 0) or self.config.collection.backfill_count
+        if count <= 0:
+            return await self._reply(
+                kwargs, "「历史回填条数」为 0。请在指令里填写正整数条数，例如 /风格拉取历史 123456789 300。"
+            )
+        for gid in group_ids:
+            asyncio.get_running_loop().create_task(self._run_backfill(gid, count=count, notify=True))
+        if group_id:
+            return await self._reply(kwargs, f"已开始回填群 {group_id}（后台执行）。结果会私聊通知。")
+        return await self._reply(kwargs, f"已开始对 {len(group_ids)} 个绑定群执行历史回填（后台执行）。结果会私聊通知。")
 
     # ------------------------------------------------------------------
     # 命令：模型管理
@@ -3667,15 +3657,16 @@ class ChatStyleTranslatorPlugin(MaiBotPlugin):
             return await self._reply(kwargs, "请在群内执行，或指定群号：/风格启用 <模型名> <群号>")
         if not self._store.is_bound(group_id):
             return await self._reply(kwargs, f"群 {group_id} 未绑定，请先 /风格绑定群 {group_id}。")
-        if model.get("status") != "approved" or not model.get("group_only"):
-            model["status"] = "approved"
-            model["group_only"] = True
-            await self._store.save_model(model, file_id=model_file)
-        group = self._store.get_group(group_id)
-        active = group.get("active_models") or []
-        if isinstance(active, list) and model_file not in active:
-            active.append(model_file)
-            await self._store.set_group_field(group_id, "active_models", active)
+        try:
+            if model.get("status") != "approved" or not model.get("group_only"):
+                model["status"] = "approved"
+                model["group_only"] = True
+                await self._store.save_model(model, file_id=model_file)
+            changed = await self._store.set_group_model_enabled(group_id, model_file, True)
+        except FileNotFoundError:
+            return await self._reply(kwargs, "模型文件已不在目录中，可能已被移动或删除。")
+        if changed is None:
+            return await self._reply(kwargs, f"群 {group_id} 未绑定，请先 /风格绑定群 {group_id}。")
         await self._refresh_global_models()
         status = f"模型「{model.get('name')}」已审核通过并挂载到群 {group_id}。"
         if self._auto_enable_models:
@@ -3706,13 +3697,10 @@ class ChatStyleTranslatorPlugin(MaiBotPlugin):
             group_id = self._command_group(kwargs)
         if not group_id:
             return await self._reply(kwargs, "请在群内执行，或指定群号：/风格停用 <模型名> <群号>")
-        group = self._store.get_group(group_id)
-        if group is None:
+        changed = await self._store.set_group_model_enabled(group_id, model_file, False)
+        if changed is None:
             return await self._reply(kwargs, f"群 {group_id} 未绑定。")
-        active = group.get("active_models") or []
-        if isinstance(active, list) and model_file in active:
-            active.remove(model_file)
-            await self._store.set_group_field(group_id, "active_models", active)
+        if changed:
             await self._refresh_global_models()
             status = f"模型「{model.get('name')}」已从群 {group_id} 摘除。"
             if self._auto_enable_models:

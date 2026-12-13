@@ -36,9 +36,10 @@ def sample_message(
     at: Optional[Dict[str, str]] = None,
     reply: Optional[Dict[str, str]] = None,
     session_id: str = "sess-1",
+    message_id: str = "msg-1",
 ) -> Dict[str, Any]:
     message: Dict[str, Any] = {
-        "message_id": "msg-1",
+        "message_id": message_id,
         "timestamp": "1.0",
         "platform": "qq",
         "session_id": session_id,
@@ -200,8 +201,8 @@ class TestExtractors:
         assert plugin._stream_map["88880001"] == "sess-1"
         assert plugin._group_stream_id("88880001") == "sess-1"
         assert plugin._group_stream_id("999") == ""
-        plugin._remember_speaker(sample_message(sender="42", text="x"))
-        assert plugin._speaker_map["sess-1"]["user_id"] == "42"
+        plugin._remember_reply_message(sample_message(sender="42", text="x"), "88880001")
+        assert plugin._reply_context_cache.resolve("sess-1", "msg-1", "88880001").incoming == "x"
 
     def test_session_map_bounded(self, monkeypatch: Any, tmp_path: Path) -> None:
         monkeypatch.setattr("chat_style_translator_plugin.plugin._MAX_SESSION_MAP_ENTRIES", 3)
@@ -304,7 +305,7 @@ class TestCollectionFlow:
         assert record["text"] == "普通聊天内容"
         assert record["sender_id"] == "20002"
         assert plugin._session_map["sess-1"] == "88880001"
-        assert plugin._speaker_map["sess-1"]["user_id"] == "20002"
+        assert plugin._reply_context_cache.resolve("sess-1", "msg-1", "88880001").incoming == "普通聊天内容"
 
     def test_collect_filters(self, tmp_path: Path) -> None:
         plugin = self.make_plugin_with_store(
@@ -312,13 +313,12 @@ class TestCollectionFlow:
             user_block={"qq": ["黑名单"], "block_slash": True},
             phrase_blacklist={"items": ["修仙"]},
         )
-        collected: List[str] = []
         for message in [
-            sample_message(sender="黑名单", text="你好"),
-            sample_message(text="/风格列表"),
-            sample_message(text="开始修仙了"),
-            sample_message(text="只有修字"),
-            sample_message(text="正常的话"),
+            sample_message(sender="黑名单", text="你好", message_id="1"),
+            sample_message(text="/风格列表", message_id="2"),
+            sample_message(text="开始修仙了", message_id="3"),
+            sample_message(text="只有修字", message_id="4"),
+            sample_message(text="正常的话", message_id="5"),
         ]:
             run(plugin.handle_message(message))
         records = plugin._store.messages_for("88880001")
@@ -331,7 +331,9 @@ class TestCollectionFlow:
         plugin = make_plugin(collection={"max_stored_messages": 3})
         plugin._store = store
         for i in range(1, 6):
-            run(plugin.handle_message(sample_message(sender=str(i), text=f"消息{i}", session_id=f"sess-{i}")))
+            run(plugin.handle_message(sample_message(
+                sender=str(i), text=f"消息{i}", session_id=f"sess-{i}", message_id=str(i),
+            )))
         assert store.message_count("88880001") == 3
         assert [r["text"] for r in store.messages_for("88880001")] == ["消息3", "消息4", "消息5"]
 
@@ -341,7 +343,7 @@ class TestCollectionFlow:
         assert plugin._store.message_count("88880001") == 0
         run(plugin.handle_message(sample_message(sender="10001", text="机器人的话2")))
         assert plugin._store.message_count("88880001") == 0
-        assert "sess-1" not in plugin._speaker_map  # 本人消息不当说话人
+        assert not plugin._reply_context_cache.resolve("sess-1", "msg-1", "88880001").incoming
 
     def test_collect_unbound_group(self, tmp_path: Path) -> None:
         plugin = self.make_plugin_with_store(tmp_path)
@@ -359,8 +361,8 @@ class TestCollectionFlow:
             triggered.append((group_id, reason))
 
         plugin._trigger_auto_analyze = fake_trigger  # type: ignore[method-assign]
-        run(plugin.handle_message(sample_message(text="1")))
-        run(plugin.handle_message(sample_message(text="2")))
+        run(plugin.handle_message(sample_message(text="1", message_id="first")))
+        run(plugin.handle_message(sample_message(text="2", message_id="second")))
         assert triggered == [("88880001", "消息条数达到阈值")]
 
 
@@ -882,8 +884,8 @@ class TestAutoEnableModels:
         for group in ("88880001", "任意未绑定群"):
             assert set(plugin._resolve_active_models(group)) == {"approved", "scoped", pending}
         assert store.get_model(pending)["status"] == "pending"
-        assert [widget.id for widget in plugin.config_widgets] == ["reply_preview"]
-        assert set(run(plugin.get_config_widget_state())) == {"reply_preview"}
+        assert [widget.id for widget in plugin.config_widgets] == ["reply_preview", "model_quality"]
+        assert set(run(plugin.get_config_widget_state())) == {"reply_preview", "model_quality"}
         assert plugin._active_model_source("approved", "88880001") == "目录自动生效"
 
         raw_config["plugin"]["auto_enable_models"] = False

@@ -110,9 +110,11 @@ def _needs_contextual_example(
     return contextual_style(f"{scene_description} {usage}")
 
 
-def _scene_style_lines(scene_style: str, statements: list[dict[str, Any]], limit: int | None) -> list[str]:
+def _scene_style_lines(
+    scene_style: str, statements: list[dict[str, Any]], limit: int | None, *, allow_sparse: bool = False,
+) -> list[str]:
     lines = []
-    if observed := observed_style(statements):
+    if observed := observed_style(statements, allow_sparse=allow_sparse and not scene_style):
         lines.append(f"表达习惯：{observed}")
     if scene_style:
         lines.append(f"场景风格：{scene_style[:limit]}")
@@ -149,15 +151,17 @@ def build_ranked_scene_reference(
         name = " ".join(str(scene.get("name") or "未命名场景").split())[:100]
         style = str(scene.get("style") or "").strip()
         statements = [item for item in scene.get("statements") or [] if isinstance(item, dict)]
-        evidence = _scene_style_lines(style, statements, 240)
-        if random_fallback and not evidence:
+        evidence = _scene_style_lines(style, statements, 240, allow_sparse=not random_fallback)
+        if not evidence:
             continue
         if random_fallback:
             heading = f"【随机场景表达参考 {len(parts) + 1}】"
         else:
             heading = f"【场景：{name}】"
-        if len(heading) > room:
-            break
+        # 标题和来源本身不构成风格证据，不能占满预算后仍计为命中。
+        prefix = evidence[0].partition("：")[0] + "："
+        if len(heading) + 1 + len(prefix) >= room:
+            continue
         block = "\n".join([heading, *evidence])
         if len(block) > room:
             if parts:
@@ -182,6 +186,28 @@ def build_ranked_scene_reference(
         included.append((model_index, name, label))
         used += len(block) + (2 if len(parts) > 1 else 0)
     return "\n\n".join(parts), included
+
+
+def _fit_overall_reference(parts: list[str], max_chars: int) -> str:
+    """多模型平分预算时先保证正文有空间，长摘要可以按剩余字数截取。"""
+    if len(parts) < 2 or max_chars <= 0:
+        return ""
+    heading, *lines = parts
+    first_label = lines[0].partition("：")[0] + "："
+    selected = [heading] if len(heading) + 2 + len(first_label) < max_chars else []
+    remaining = max_chars - sum(map(len, selected))
+    for line in lines:
+        room = remaining - (2 if selected else 0)
+        label, _, body = line.partition("：")
+        if room <= len(label) + 1:
+            if not selected:
+                return body[:room].rstrip()
+            break
+        selected.append(line[:room].rstrip())
+        remaining = room - len(selected[-1])
+        if len(line) > room:
+            break
+    return "\n\n".join(selected)
 
 
 def build_rewrite_reference(
@@ -265,6 +291,8 @@ def build_rewrite_reference(
                 observed = observed_group_style(model_scenes)
             if observed:
                 parts.insert(1, f"表达习惯：{observed}")
+            if ranked_scenes == [] and not enable_matching:
+                return _fit_overall_reference(parts, max_chars)
         if enable_matching and speaker:
             user_id = str(speaker.get("user_id") or "").strip()
             profile = next((member for member in members if user_id and str(member.get("user_id") or "") == user_id), None)

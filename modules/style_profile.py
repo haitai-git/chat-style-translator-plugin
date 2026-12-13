@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import sqlite3
+import unicodedata
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any, Dict, Iterable
 
 logger = logging.getLogger("chat_style_translator.style_profile")
 _PROFILE_TEXT_BUDGET = 1800
+_QUALITY_VERSION = 2
 _MODEL_FIELDS = ("model_id", "name", "status", "group_id", "group_only", "global_apply", "global_disabled")
 
 _NON_CHAT_TEXT = re.compile(r"https?://|\[(?:图片|表情包?|视频|语音|image|video|record|face)(?:[^]]*)\]", re.I)
@@ -43,23 +45,30 @@ def _ordinary_scenes(scenes: Iterable[dict[str, Any]]) -> Iterable[dict[str, Any
 
 def observed_group_style(scenes: list[dict[str, Any]]) -> str:
     return observed_style(
-        statement
-        for scene in _ordinary_scenes(scenes)
-        for statement in _records(scene.get("statements"))
+        (statement for scene in _ordinary_scenes(scenes) for statement in _records(scene.get("statements"))),
+        allow_sparse=True,
     )
 
 
-def observed_style(statements: Iterable[Dict[str, Any]]) -> str:
+def _chat_text(statement: Dict[str, Any]) -> str:
+    raw = statement.get("text")
+    text = raw.strip() if isinstance(raw, str) else ""
+    if text.startswith(("/", "／")) or _NON_CHAT_TEXT.search(text) or not any(ch.isalnum() for ch in text):
+        return ""
+    return text
+
+
+def observed_style(statements: Iterable[Dict[str, Any]], *, allow_sparse: bool = False) -> str:
     texts = dict.fromkeys(
         text for statement in statements
-        if (text := str(statement.get("text") or "").strip())
-        and any(ch.isalnum() for ch in text)
-        and not _NON_CHAT_TEXT.search(text)
-        and not text.startswith("/")
+        if (text := _chat_text(statement))
     )
-    if len(texts) < 3:
+    if not texts or (len(texts) < 3 and not allow_sparse):
         return ""
     lengths = [len("".join(text.split())) for text in texts]
+    if len(texts) < 3:
+        # 极少量样本只报长度，不概括群友的习惯，也不向模型暴露原话。
+        return f"仅 {len(texts)} 条样本，长度中位数 {median(lengths):g} 字符"
     observations = [f"样本长度中位数 {median(lengths):g} 字符"]
     if 2 * sum(text[-1] not in "。！？.!?…；;" for text in texts) > len(texts):
         observations.append("多数句子省略句末标点")
@@ -114,8 +123,51 @@ def build_model_profile(model: dict[str, Any]) -> dict[str, Any]:
         profile["style_snapshots"] = list(reversed(_profile_snapshots(model, scenes)))
     profile["observations"] = observed_group_style(scenes)
     profile["scene_count"] = len(scenes)
-    profile["statement_count"] = sum(1 for scene in scenes for _ in _records(scene.get("statements")))
+    speakers = {
+        user_id for member in _records(model.get("members"))
+        if (user_id := str(member.get("user_id") or "").strip()).isdigit()
+    }
+    total = valid = 0
+    distinct = set()
+    for scene in scenes:
+        for statement in _records(scene.get("statements")):
+            total += 1
+            text = _chat_text(statement)
+            if not text:
+                continue
+            valid += 1
+            normalized = unicodedata.normalize("NFKC", text).casefold()
+            distinct.add(" ".join(normalized.split()).rstrip(" 。.!?~…"))
+            speaker = str(statement.get("speaker") or "").strip()
+            if not speaker.isdigit():
+                speaker = str(statement.get("sender_id") or "").strip()
+            if speaker.isdigit():
+                speakers.add(speaker)
+    profile["statement_count"] = total
+    profile["valid_count"] = valid
+    profile["unique_count"] = len(distinct)
+    profile["speaker_count"] = len(speakers)
+    profile["quality_version"] = _QUALITY_VERSION
     return profile
+
+
+def has_current_quality(profile: dict[str, Any]) -> bool:
+    """旧版或残缺的派生统计可以从原模型重建。"""
+    counters = ("scene_count", "statement_count", "valid_count", "unique_count", "speaker_count")
+    return (
+        profile.get("quality_version") == _QUALITY_VERSION
+        and all(type(profile.get(key)) is int and profile[key] >= 0 for key in counters)
+        and profile["unique_count"] <= profile["valid_count"] <= profile["statement_count"]
+    )
+
+
+def quality_summary(profile: dict[str, Any]) -> str:
+    valid, unique = profile["valid_count"], profile["unique_count"]
+    duplicate_rate = f"{(valid - unique) / valid:.1%}" if valid else "暂无样本"
+    return (
+        f"{profile['scene_count']} 个场景 · 有效语句 {unique} 条（去重后）"
+        f" · 重复率 {duplicate_rate} · 覆盖 {profile['speaker_count']} 人"
+    )
 
 
 def _member_styles(model: dict[str, Any]) -> dict[str, dict[str, Any]]:

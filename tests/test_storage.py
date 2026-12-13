@@ -57,6 +57,14 @@ class TestMessages:
         run(store.clear_messages("111"))
         assert store.message_count("111") == 0
 
+    def test_single_append_deduplicates_known_ids_only(self, tmp_path: Path) -> None:
+        store = StyleStore(tmp_path)
+        assert run(store.append_message("111", {"id": "a", "text": "收到"})) == 1
+        assert run(store.append_message("111", {"id": "a", "text": "收到"})) == 1
+        assert run(store.append_message("222", {"id": "a", "text": "收到"})) == 1
+        assert run(store.append_message("111", {"text": "收到"})) == 2
+        assert run(store.append_message("111", {"text": "收到"})) == 3
+
     def test_batch_append_dedup(self, tmp_path: Path) -> None:
         """批量追加（历史回填用）：按消息 ID 去重、空文本跳过、不污染已有数据。"""
         store = StyleStore(tmp_path)

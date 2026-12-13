@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .storage import StyleStore
-from .style_profile import contextual_style, observed_group_style
+from .style_profile import contextual_style, observed_group_style, observed_style
 
 logger = logging.getLogger("chat_style_translator.retrieval")
 _MIN_SIMILARITY = 0.72
@@ -59,12 +59,23 @@ class Scene:
     document: str
     fingerprint: str
 
+    @cached_property
+    def has_random_style(self) -> bool:
+        if self.contextual:
+            return False
+        if str(self.data.get("style") or "").strip():
+            return True
+        statements = self.data.get("statements") or []
+        return len(statements) >= 3 and bool(observed_style(s for s in statements if isinstance(s, dict)))
+
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> Scene:
         name, description, note, style = (
             str(data.get(field) or "").strip() for field in ("name", "description", "note", "style")
         )
-        statements = [item for item in data.get("statements") or [] if isinstance(item, dict)]
+        if not isinstance(data.get("statements", []), list):
+            data = {**data, "statements": []}
+        statements = [item for item in data.get("statements", []) if isinstance(item, dict)]
         example_postings: dict[str, list[int]] = defaultdict(list)
         meanings = {}
         contexts = []
@@ -115,6 +126,11 @@ class SearchModelCache:
         data = store.get_model(file_id) if index_scenes else store.get_model_profile(file_id)
         if not data:
             return None
+        # 用户可直接编辑 JSON。隔离结构异常的列表，避免一份导入文件中断整个目录的检索。
+        if index_scenes:
+            for field in ("scenes", "members", "style_snapshots"):
+                if field in data and not isinstance(data[field], list):
+                    data = {**data, field: []}
         scenes = tuple(
             Scene.from_data(scene) for scene in data.get("scenes") or [] if isinstance(scene, dict)
         ) if index_scenes else ()

@@ -16,7 +16,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .style_profile import StyleProfileCache, build_model_profile
+from .style_profile import StyleProfileCache, build_model_profile, has_current_quality
 
 logger = logging.getLogger("chat_style_translator.storage")
 
@@ -63,6 +63,10 @@ def _message_timestamp(message: Dict[str, Any]) -> float:
         return 0.0
 
 
+class GroupBindingChanged(Exception):
+    """后台任务对应的绑定已结束。"""
+
+
 class StyleStore:
     """插件全部持久化数据的中转层。"""
 
@@ -102,10 +106,15 @@ class StyleStore:
 
         return self.list_groups().get(str(group_id).strip())
 
-    def is_bound(self, group_id: str) -> bool:
-        """该群是否已绑定。"""
+    @staticmethod
+    def binding_key(group: Dict[str, Any]) -> str:
+        return str(group.get("binding_id") or group.get("bind_time") or "")
 
-        return self.get_group(group_id) is not None
+    def is_bound(self, group_id: str, *, binding: str | None = None) -> bool:
+        """检查群是否绑定，或是否仍为任务开始时的绑定。"""
+
+        group = self.get_group(group_id)
+        return group is not None and (binding is None or self.binding_key(group) == binding)
 
     async def bind_group(
         self,
@@ -137,6 +146,7 @@ class StyleStore:
                     "group_name": group_name,
                     "source": source or "command",
                     "bind_time": time.time(),
+                    "binding_id": uuid.uuid4().hex,
                     "active_models": [],
                     "last_analyzed_at": 0.0,
                 }
@@ -194,22 +204,23 @@ class StyleStore:
                 return False
             del groups[group_id]
             _atomic_write(self._groups_path, groups)
-        messages_path = self._messages_dir / f"{group_id}.json"
-        if messages_path.is_file():
-            messages_path.unlink(missing_ok=True)
+            self._messages_path(group_id).unlink(missing_ok=True)
         return True
 
-    async def set_group_field(self, group_id: str, key: str, value: Any) -> None:
+    async def set_group_field(
+        self, group_id: str, key: str, value: Any, *, binding: str | None = None,
+    ) -> bool:
         """更新群信息中的单个字段。"""
 
         group_id = str(group_id).strip()
         async with self._lock:
             groups = _read_json(self._groups_path, {})
             group = groups.get(group_id)
-            if group is None:
-                return
+            if group is None or (binding is not None and self.binding_key(group) != binding):
+                return False
             group[key] = value
             _atomic_write(self._groups_path, groups)
+            return True
 
     # ------------------------------------------------------------------
     # 消息收集
@@ -232,18 +243,21 @@ class StyleStore:
         return total
 
     async def merge_history(
-        self, group_id: str, messages: List[Dict[str, Any]], max_stored: int = 0
+        self, group_id: str, messages: List[Dict[str, Any]], max_stored: int = 0,
+        *, binding: str | None = None,
     ) -> tuple[int, int]:
-        """按消息时间合并、去重及裁剪，返回实际保留的新增条数和当前总数。"""
+        """实时收集和历史回填共用的去重、排序及裁剪，返回实际保留的新增条数和当前总数。"""
 
         valid = [m for m in messages if isinstance(m, dict) and str(m.get("text") or "").strip()]
         async with self._lock:
+            if binding is not None and not self.is_bound(group_id, binding=binding):
+                raise GroupBindingChanged
             path = self._messages_path(group_id)
             data = _read_json(path, {})
             items = data.get("items", [])
             if not isinstance(items, list):
                 items = []
-            seen = {str(item.get("id") or "").strip() for item in items}
+            seen = {str(item.get("id") or "").strip() for item in items if isinstance(item, dict)}
             inserted = []
             for message in valid:
                 message_id = str(message.get("id") or "").strip()
@@ -269,21 +283,7 @@ class StyleStore:
         防止消息文件无限增长。
         """
 
-        group_id = str(group_id).strip()
-        if not message.get("text"):
-            return self.message_count(group_id)
-        async with self._lock:
-            data = _read_json(self._messages_path(group_id), {})
-            items = data.get("items", [])
-            if not isinstance(items, list):
-                items = []
-            items.append(message)
-            if max_stored > 0 and len(items) > max_stored:
-                items = sorted(items, key=_message_timestamp)[-max_stored:]
-            data["items"] = items
-            data["count"] = len(items)
-            _atomic_write(self._messages_path(group_id), data)
-            return len(items)
+        return await self.append_messages(group_id, [message], max_stored)
 
     def message_count(self, group_id: str) -> int:
         """返回指定群已收集的消息条数。"""
@@ -317,11 +317,15 @@ class StyleStore:
             _atomic_write(self._messages_path(group_id), data)
             return len(items)
 
-    async def remove_messages(self, group_id: str, consumed: List[Dict[str, Any]]) -> None:
+    async def remove_messages(
+        self, group_id: str, consumed: List[Dict[str, Any]], *, binding: str | None = None,
+    ) -> None:
         """只清理分析快照中已处理的记录，保留后来追加的消息。"""
 
         remaining = Counter(json.dumps(message, sort_keys=True) for message in consumed)
         async with self._lock:
+            if binding is not None and not self.is_bound(group_id, binding=binding):
+                return
             path = self._messages_path(group_id)
             data = _read_json(path, {})
             items = data.get("items")
@@ -415,7 +419,7 @@ class StyleStore:
         if revision is None:
             return None
         profile = self._profiles.get(self._profile_key(file_id), json.dumps(revision))
-        if profile is not None:
+        if profile is not None and has_current_quality(profile):
             return profile
         model = _read_json(self._model_path(file_id), {})
         if model and self.model_revision(file_id) == revision:
@@ -479,7 +483,9 @@ class StyleStore:
             return None
         return self.get_model(model_file_id)
 
-    async def save_model(self, model: Dict[str, Any], *, file_id: str | None = None) -> None:
+    async def save_model(
+        self, model: Dict[str, Any], *, file_id: str | None = None, binding: str | None = None,
+    ) -> None:
         """保存模型（写入模型保存目录，可直接手动编辑该文件）。
 
         更新已有模型（如 /风格启用、/风格重命名）时：按内部 model_id 精确定位
@@ -493,6 +499,8 @@ class StyleStore:
             model["model_id"] = model_id
         model["updated_at"] = time.time()
         async with self._lock:
+            if binding is not None and not self.is_bound(str(model["group_id"]), binding=binding):
+                raise GroupBindingChanged
             target_file = file_id
             if target_file is None:
                 for candidate in self.list_model_ids():

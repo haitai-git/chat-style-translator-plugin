@@ -74,10 +74,13 @@ class TestComponents:
             by_type.setdefault(component["type"], []).append(component)
         hooks = by_type.get("HOOK_HANDLER", [])
         commands = by_type.get("COMMAND", [])
-        assert len(hooks) == 3, hooks
+        assert len(hooks) == 4, hooks
         assert len(commands) == 23, [c["name"] for c in commands]
         hook_names = {(h["metadata"]["hook"], h["metadata"]["handler_name"]) for h in hooks}
         assert ("chat.receive.after_process", "handle_message") in hook_names
+        assert ("send_service.after_send", "observe_sent_phrases") in hook_names
+        sent = next(h for h in hooks if h["metadata"]["handler_name"] == "observe_sent_phrases")
+        assert sent["metadata"]["mode"] == "observe"
         assert ("maisaka.replyer.after_response", "rewrite_style_response") in hook_names
         assert ("maisaka.replyer.after_response", "garbage_guard") in hook_names or \
             ("maisaka.replyer.after_response", "guard_garbage_response") in hook_names

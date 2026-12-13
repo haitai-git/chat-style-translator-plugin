@@ -157,11 +157,17 @@ model_b = "beta"
         assert inject["embedding_task"]["choices"] == ["embedding", "image_embedding"]
         assert inject["embedding_task"]["default"] == "embedding"
         assert sorted(inject, key=lambda name: inject[name]["order"]) == [
-            "enabled", "rewrite_strength", "block_emoji", "reference_mode", "semantic_retrieval",
+            "enabled", "adaptive_strength", "rewrite_strength", "block_emoji", "reference_mode", "semantic_retrieval",
             "embedding_task", "auto_enable_models", "limit_sentence_end_particles", "global_models",
             "rewrite_model", "max_chars",
             "enrich_min_chars", "enrich_short_replies", "rewrite_timeout_seconds", "hook_timeout_seconds",
+            "limit_catchphrases", "extra_catchphrases", "catchphrase_threshold",
         ]
+        assert inject["adaptive_strength"]["ui_type"] == "switch"
+        assert inject["limit_catchphrases"]["ui_type"] == "switch"
+        assert inject["catchphrase_threshold"]["ui_type"] == "slider"
+        assert inject["catchphrase_threshold"]["min"] == 1 and inject["catchphrase_threshold"]["max"] == 20
+        assert inject["catchphrase_threshold"]["default"] == 3
         assert inject["rewrite_strength"]["ui_type"] == "slider"
         assert inject["rewrite_strength"]["min"] == 0 and inject["rewrite_strength"]["max"] == 100
         assert inject["enrich_min_chars"]["type"] == "integer"
